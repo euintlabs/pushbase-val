@@ -30,6 +30,5 @@ is this expected under some constraint we missed. and if it is, whats the canoni
 slice live on devnet:
 - SliceEngine    `oct67rX1HNhbG8gSqN5cEk2unyrvUcyWcP5AKGoq9MMjj2M`
 - SliceValidator `oct5UQZgeYcknUo2S58Z5tjDba9Qt1YJr6ARNoqwyToHCjS`
-- reverting tx   `a04581043c6b0dc00948...`
 
 `slice_repro.log` is the raw deploy + run output. happy to run a different bisect variant.
