@@ -1,0 +1,159 @@
+contract SliceEngine {
+
+  const STATUS_LOCKED  = 1
+  const STATUS_SETTLED = 3
+
+  state {
+    owner:             address
+    paused:            int
+
+    validator_of:      map[int]address
+    type_active:       map[int]int
+
+    next_job_id:       int
+    job_type:          map[int]int
+    job_validator:     map[int]address
+    job_bounty:        map[int]int
+    job_remaining:     map[int]int
+    job_quorum:        map[int]int
+    job_status:        map[int]int
+
+    job_assigned_at:    map[int]map[int]address
+    job_has_assignment: map[int]map[address]int
+
+    job_attest_payload: map[int]map[address]string
+    job_has_attested:   map[int]map[address]int
+    job_attest_count:   map[int]int
+  }
+
+  event Trace(job_id: int, label: int)
+  event JobPosted(job_id: int, q: int)
+  event JobAssigned(job_id: int, soul: address, slot: int)
+  event JobAttested(job_id: int, soul: address)
+  event JobSettled(job_id: int)
+  event WinnerPaid(job_id: int, soul: address, amount: int)
+  event LoserSlashed(job_id: int, soul: address)
+
+  constructor() {
+    self.owner       = origin
+    self.next_job_id = 1
+  }
+
+  private fn only_owner() { require(caller == self.owner, "not owner") }
+  private fn not_paused() { require(self.paused == 0, "paused") }
+
+  private fn require_caller_is_job_validator(job_id: int) {
+    let jt = self.job_type[job_id]
+    let v  = self.validator_of[jt]
+    require(caller == v, "caller not job validator")
+  }
+
+  fn register_validator(job_type: int, v: address): bool {
+    only_owner()
+    self.validator_of[job_type] = v
+    self.type_active[job_type]  = 1
+    return true
+  }
+
+  fn post_job(job_type: int, quorum: int, bounty: int, soul_a: address, soul_b: address, soul_c: address): int {
+    not_paused()
+    require(self.type_active[job_type] == 1, "validator inactive")
+    let v = self.validator_of[job_type]
+    let id = self.next_job_id
+    self.next_job_id = id + 1
+    self.job_type[id]      = job_type
+    self.job_validator[id] = v
+    self.job_bounty[id]    = bounty
+    self.job_remaining[id] = bounty
+    self.job_quorum[id]    = quorum
+    self.job_status[id]    = STATUS_LOCKED
+    self.job_assigned_at[id][0] = soul_a
+    self.job_assigned_at[id][1] = soul_b
+    self.job_assigned_at[id][2] = soul_c
+    self.job_has_assignment[id][soul_a] = 1
+    self.job_has_assignment[id][soul_b] = 1
+    self.job_has_assignment[id][soul_c] = 1
+    call(v, "init_job", id, bounty, quorum)
+    call(v, "register_claimer", id, soul_a)
+    call(v, "register_claimer", id, soul_b)
+    call(v, "register_claimer", id, soul_c)
+    emit JobPosted(id, quorum)
+    return id
+  }
+
+  fn attest_for(soul_addr: address, job_id: int, payload: string): bool {
+    not_paused()
+    require(self.job_has_assignment[job_id][soul_addr] == 1, "soul not assigned")
+    require(self.job_status[job_id] == STATUS_LOCKED, "job not locked")
+    require(self.job_has_attested[job_id][soul_addr] == 0, "already attested")
+    self.job_attest_payload[job_id][soul_addr] = payload
+    self.job_has_attested[job_id][soul_addr]   = 1
+    self.job_attest_count[job_id]              = self.job_attest_count[job_id] + 1
+    let v = self.job_validator[job_id]
+    call(v, "accept_submission", job_id, soul_addr, payload)
+    emit JobAttested(job_id, soul_addr)
+    return true
+  }
+
+  fn auto_finalize(job_id: int): bool {
+    emit Trace(job_id, 100)
+    not_paused()
+    emit Trace(job_id, 101)
+    require(self.job_status[job_id] == STATUS_LOCKED, "not finalizable")
+    emit Trace(job_id, 102)
+    require(self.job_attest_count[job_id] >= self.job_quorum[job_id], "not ready")
+    emit Trace(job_id, 103)
+    self.job_status[job_id] = STATUS_SETTLED
+    emit Trace(job_id, 104)
+    let jt = self.job_type[job_id]
+    let v = self.validator_of[jt]
+    emit Trace(job_id, 123)
+    call(v, "finalize", job_id)
+    emit Trace(job_id, 124)
+    emit JobSettled(job_id)
+    return true
+  }
+
+  fn pay_winner(job_id: int, soul_addr: address, amount: int): bool {
+    emit Trace(job_id, 200)
+    not_paused()
+    emit Trace(job_id, 201)
+    require_caller_is_job_validator(job_id)
+    emit Trace(job_id, 202)
+    require(self.job_status[job_id] == STATUS_SETTLED, "job not settled")
+    require(is_address(soul_addr), "bad soul")
+    require(amount > 0, "zero amount")
+    let remaining = self.job_remaining[job_id]
+    require(remaining >= amount, "remaining insufficient")
+    emit Trace(job_id, 203)
+    self.job_remaining[job_id] = remaining - amount
+    emit Trace(job_id, 204)
+    emit WinnerPaid(job_id, soul_addr, amount)
+    return true
+  }
+
+  fn slash_loser(job_id: int, soul_addr: address, reason: string): bool {
+    emit Trace(job_id, 300)
+    not_paused()
+    require_caller_is_job_validator(job_id)
+    require(self.job_status[job_id] == STATUS_SETTLED, "job not settled")
+    emit LoserSlashed(job_id, soul_addr)
+    return true
+  }
+
+  fn finalize_residual(job_id: int): bool {
+    emit Trace(job_id, 400)
+    not_paused()
+    require_caller_is_job_validator(job_id)
+    require(self.job_status[job_id] == STATUS_SETTLED, "job not settled")
+    self.job_remaining[job_id] = 0
+    return true
+  }
+
+  view fn job_status_of(job_id: int): int { return self.job_status[job_id] }
+  view fn job_validator_of(job_id: int): address { return self.job_validator[job_id] }
+  view fn validator_for(job_type: int): address { return self.validator_of[job_type] }
+  view fn job_remaining_of(job_id: int): int { return self.job_remaining[job_id] }
+  view fn next_id(): int { return self.next_job_id }
+  view fn attestations_of(job_id: int): int { return self.job_attest_count[job_id] }
+}

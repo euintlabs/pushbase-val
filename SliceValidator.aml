@@ -1,0 +1,117 @@
+contract SliceValidator {
+
+  const WORKER_SHARE_BPS = 7500
+  const FEE_DENOMINATOR  = 10000
+
+  state {
+    owner:           address
+    work_engine:     address
+
+    job_quorum:      map[int]int
+    job_bounty:      map[int]int
+    job_initialized: map[int]int
+    job_finalized:   map[int]int
+
+    submission_count: map[int]int
+    sub_at:           map[int]map[int]address
+    sub_value:        map[int]map[address]int
+    has_submitted:    map[int]map[address]int
+
+    yes_count: map[int]int
+    no_count:  map[int]int
+  }
+
+  event Trace(job_id: int, label: int)
+  event JobInit(job_id: int)
+  event Submission(job_id: int, soul: address, value: int)
+  event Consensus(job_id: int, winning: int, winners: int, losers: int)
+  event Finalized(job_id: int)
+
+  constructor(work_engine_addr: address) {
+    self.owner       = origin
+    self.work_engine = work_engine_addr
+  }
+
+  private fn only_engine() { require(caller == self.work_engine, "not engine") }
+
+  fn init_job(job_id: int, bounty: int, quorum: int): bool {
+    only_engine()
+    self.job_quorum[job_id]      = quorum
+    self.job_bounty[job_id]      = bounty
+    self.job_initialized[job_id] = 1
+    emit JobInit(job_id)
+    return true
+  }
+
+  fn register_claimer(job_id: int, soul: address): bool {
+    only_engine()
+    return true
+  }
+
+  fn accept_submission(job_id: int, soul: address, payload: string): bool {
+    only_engine()
+    require(self.job_finalized[job_id] == 0, "job finalized")
+    require(self.has_submitted[job_id][soul] == 0, "duplicate")
+    let v = 0
+    if payload == "1" || payload == "yes" || payload == "true" { v = 1 }
+    let cnt = self.submission_count[job_id]
+    self.sub_at[job_id][cnt]         = soul
+    self.sub_value[job_id][soul]     = v
+    self.has_submitted[job_id][soul] = 1
+    self.submission_count[job_id]    = cnt + 1
+    if v == 1 { self.yes_count[job_id] += 1 } else { self.no_count[job_id] += 1 }
+    emit Submission(job_id, soul, v)
+    return true
+  }
+
+  fn finalize(job_id: int): bool {
+    emit Trace(job_id, 500)
+    only_engine()
+    emit Trace(job_id, 501)
+    require(self.job_initialized[job_id] == 1, "not init")
+    require(self.job_finalized[job_id] == 0, "already finalized")
+    emit Trace(job_id, 502)
+
+    let total = self.submission_count[job_id]
+    require(total >= 3, "not enough submissions")
+    let yes = self.yes_count[job_id]
+    let no  = self.no_count[job_id]
+    let consensus_v = 0
+    if yes > no { consensus_v = 1 }
+    self.job_finalized[job_id] = 1
+    let winner_count = no
+    if consensus_v == 1 { winner_count = yes }
+    let bounty = self.job_bounty[job_id]
+    let worker_share = bounty * WORKER_SHARE_BPS / FEE_DENOMINATOR
+    let per_winner = 0
+    if winner_count > 0 { per_winner = worker_share / winner_count }
+    emit Trace(job_id, 503)
+
+    let idx = 0
+    while idx < total {
+      let s = self.sub_at[job_id][idx]
+      let val = self.sub_value[job_id][s]
+      if val == consensus_v {
+        emit Trace(job_id, 510)
+        call(self.work_engine, "pay_winner", job_id, s, per_winner)
+        emit Trace(job_id, 511)
+      } else {
+        emit Trace(job_id, 520)
+        call(self.work_engine, "slash_loser", job_id, s, "wrong_value")
+        emit Trace(job_id, 521)
+      }
+      idx = idx + 1
+    }
+    emit Trace(job_id, 530)
+    call(self.work_engine, "finalize_residual", job_id)
+    emit Trace(job_id, 531)
+
+    emit Consensus(job_id, consensus_v, winner_count, total - winner_count)
+    emit Finalized(job_id)
+    return true
+  }
+
+  view fn is_finalized(job_id: int): int { return self.job_finalized[job_id] }
+  view fn submission_total(job_id: int): int { return self.submission_count[job_id] }
+  view fn engine_addr(): address { return self.work_engine }
+}
